@@ -1,0 +1,18 @@
+# Segredos — nunca commitar
+.env
+credentials.json
+secrets.toml
+
+# Ambiente virtual / cache Python
+venv/
+__pycache__/
+*.pyc
+
+# Dados sensíveis de clientes (PDFs reais de faturamento) — não é código
+Relatórios/
+
+# Código legado — mantido só localmente para eventual recuperação
+legado/
+
+# Configuração local do Claude Code (específica da máquina)
+.claude/settings.local.json

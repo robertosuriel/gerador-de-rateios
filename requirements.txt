@@ -1,0 +1,10 @@
+PyMuPDF
+google-generativeai
+google-api-python-client
+google-auth
+gspread
+pandas
+streamlit
+python-dotenv
+requests
+openpyxl
