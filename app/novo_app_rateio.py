@@ -26,7 +26,7 @@ import google.generativeai as genai
 from google.api_core.retry import Retry as _GoogleRetry
 from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
-from config import GEMINI_API_KEY
+from config import GEMINI_API_KEY, GOOGLE_SHEETS_CREDENTIALS
 import gestao_creditos
 import registro_relatorios
 # Supondo que você tenha este módulo local no seu projeto
@@ -267,7 +267,7 @@ with tab_rateio:
                         pdf_bytes = arquivo.read()
 
                         hash_pdf = registro_relatorios.calcular_hash(pdf_bytes)
-                        gc_check = gspread.service_account(filename=str(_CREDENTIALS_PATH))
+                        gc_check = gspread.service_account(filename=GOOGLE_SHEETS_CREDENTIALS)
                         duplicado = registro_relatorios.verificar_duplicado(gc_check, hash_pdf)
                         if duplicado and not forcar_duplicado:
                             resultados[arquivo.name] = ("duplicado", duplicado)
@@ -325,7 +325,7 @@ with tab_saude:
 
     @st.cache_data(ttl=300, show_spinner="Carregando dados das usinas...")
     def _carregar_dados_saude():
-        gc = gspread.service_account(filename=str(_CREDENTIALS_PATH))
+        gc = gspread.service_account(filename=GOOGLE_SHEETS_CREDENTIALS)
         return gestao_creditos.carregar_dados(gc)
 
     try:
@@ -438,7 +438,7 @@ with tab_saude:
                 if st.button("📥 Gerar Planilha Gerencial", key=f"btn_gerencial_{cnpj_sel}", type="primary"):
                     with st.spinner(f"Gerando planilha gerencial de {cnpj_sel}..."):
                         try:
-                            gc_gerencial = gspread.service_account(filename=str(_CREDENTIALS_PATH))
+                            gc_gerencial = gspread.service_account(filename=GOOGLE_SHEETS_CREDENTIALS)
                             nome, url = gestao_creditos.gerar_planilha_gerencial(
                                 gc_gerencial, df_usinas_cnpj, df_cliente_mensal, df_saldo_atual, df_leads_atual, cnpj_sel
                             )
@@ -470,7 +470,7 @@ with tab_relatorios:
 
     @st.cache_data(ttl=300, show_spinner="Carregando relatórios...")
     def _carregar_relatorios():
-        gc = gspread.service_account(filename=str(_CREDENTIALS_PATH))
+        gc = gspread.service_account(filename=GOOGLE_SHEETS_CREDENTIALS)
         return registro_relatorios.listar_relatorios(gc)
 
     try:
@@ -517,7 +517,7 @@ with tab_relatorios:
                         col_sim, col_nao = st.columns(2)
                         with col_sim:
                             if st.button("✅ Confirmar cancelamento", key=f"sim_{id_rel}", type="primary"):
-                                gc_cancel = gspread.service_account(filename=str(_CREDENTIALS_PATH))
+                                gc_cancel = gspread.service_account(filename=GOOGLE_SHEETS_CREDENTIALS)
                                 with st.spinner("Cancelando relatório..."):
                                     resultado = registro_relatorios.cancelar_relatorio(gc_cancel, id_rel, motivo)
                                 st.success(f"Relatório cancelado. Linhas removidas: {resultado['linhas_removidas']}")
