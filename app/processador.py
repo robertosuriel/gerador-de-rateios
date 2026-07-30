@@ -38,6 +38,14 @@ ABA_CENTRAL_LEADS_ATUAL = "fato_leads_atual"
 STATUS_COMPENSANDO = ("compensando", "primeiro faturamento")
 STATUS_AGUARDANDO_COMPENSACAO = "aguardando compensação"
 STATUS_AGUARDANDO_RATEIO = "aguardando rateio"
+STATUS_TROCA_TITULARIDADE = "troca de titularidade"
+
+# A Gestão de Leads tem outros status além desses (ex.: "Contrato em Assinatura" — cliente
+# ainda nem foi codificado pela Coelba) que não representam demanda real na usina e não
+# devem contar em nenhum indicador.
+STATUS_RELEVANTES = set(STATUS_COMPENSANDO) | {
+    STATUS_AGUARDANDO_COMPENSACAO, STATUS_AGUARDANDO_RATEIO, STATUS_TROCA_TITULARIDADE,
+}
 
 
 # ==========================================
@@ -194,15 +202,18 @@ def _gerar_resumo(dados_gemini: dict, ug_codigo: int, df_leads: pd.DataFrame) ->
 
     # ── Ocupação + Compensando + Aguardando Compensação + Aguardando Rateio ────
     # (a partir da Gestão de Leads — fonte da verdade de quem pertence à usina)
-    ocupacao = compensando = aguardando_compensacao = aguardando_rateio = 0.0
+    ocupacao = compensando = aguardando_compensacao = aguardando_rateio = troca_titularidade = 0.0
     cols = _localizar_colunas_leads(df_leads) if not df_leads.empty else {}
 
     if not df_leads.empty and cols.get("codigo"):
         for _, row in df_leads.iterrows():
+            status = str(row.get(cols["status"], "")).strip().lower() if cols.get("status") else ""
+            if status not in STATUS_RELEVANTES:
+                continue
+
             k = _to_int(row.get(cols["codigo"], ""))
             contratado = _to_float(row.get(cols["compensavel"], 0)) if cols.get("compensavel") else 0.0
             consumo_3m = consumo_3m_lookup[k] if k is not None and k in consumo_3m_lookup else contratado
-            status = str(row.get(cols["status"], "")).strip().lower() if cols.get("status") else ""
 
             ocupacao += consumo_3m
             if status in STATUS_COMPENSANDO:
@@ -211,6 +222,8 @@ def _gerar_resumo(dados_gemini: dict, ug_codigo: int, df_leads: pd.DataFrame) ->
                 aguardando_compensacao += contratado
             elif status == STATUS_AGUARDANDO_RATEIO:
                 aguardando_rateio += contratado
+            elif status == STATUS_TROCA_TITULARIDADE:
+                troca_titularidade += contratado
 
     percentual_ocupado = round((ocupacao / geracao_media * 100), 2) if geracao_media else 0.0
 
@@ -257,6 +270,7 @@ def _gerar_resumo(dados_gemini: dict, ug_codigo: int, df_leads: pd.DataFrame) ->
         {"Indicador": "Compensando (kWh)",                "Valor": compensando},
         {"Indicador": "Aguardando Compensação (kWh)",     "Valor": aguardando_compensacao},
         {"Indicador": "Aguardando Rateio (kWh)",          "Valor": aguardando_rateio},
+        {"Indicador": "Troca de Titularidade (kWh)",      "Valor": troca_titularidade},
     ]
     return pd.DataFrame(linhas)
 

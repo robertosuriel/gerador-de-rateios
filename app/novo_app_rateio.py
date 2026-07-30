@@ -366,6 +366,9 @@ with tab_saude:
                     <div class="metric-row"><span>Compensando:</span> <strong>{ind['compensando']:,.0f} kWh</strong></div>
                     <div class="metric-row"><span>Aguard. Compensação:</span> <strong>{ind['aguardando_compensacao']:,.0f} kWh</strong></div>
                     <div class="metric-row"><span>Aguard. Rateio:</span> <strong>{ind['aguardando_rateio']:,.0f} kWh</strong></div>
+                    <div class="metric-row"><span>Troca de Titularidade:</span> <strong>{ind['troca_titularidade']:,.0f} kWh</strong></div>
+                    <div class="metric-row"><span>Ocupação Temporária:</span> <strong>{ind['ocupacao_temporaria']:,.0f} kWh ({ind['percentual_ocupado_temporario']:.0f}%)</strong></div>
+                    <div class="metric-row"><span>Capacidade Emprestável:</span> <strong>{ind['capacidade_emprestavel_kwh']:,.0f} kWh</strong></div>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -400,6 +403,10 @@ with tab_saude:
                         "Compensando (kWh)": ind_u["compensando"],
                         "Aguard. Compensação (kWh)": ind_u["aguardando_compensacao"],
                         "Aguard. Rateio (kWh)": ind_u["aguardando_rateio"],
+                        "Troca de Titularidade (kWh)": ind_u["troca_titularidade"],
+                        "Ocupação Temporária (kWh)": ind_u["ocupacao_temporaria"],
+                        "% Ocupado Temporário": ind_u["percentual_ocupado_temporario"],
+                        "Capacidade Emprestável (kWh)": ind_u["capacidade_emprestavel_kwh"],
                         "Caso": f"{caso['caso'].upper()} — {caso['descricao']}",
                     })
                 st.dataframe(pd.DataFrame(linhas_tabela), use_container_width=True, hide_index=True)
@@ -407,13 +414,84 @@ with tab_saude:
                 st.markdown("#### 👥 Clientes por usina")
                 for ind_u in ind_cnpj["usinas"]:
                     with st.expander(f"{ind_u['usina']} — {ind_u['meses_autonomia_usina']:.1f} meses de autonomia"):
-                        df_clientes = gestao_creditos.indicadores_clientes(
-                            df_cliente_mensal, df_saldo_atual, ind_u["usina"]
+                        df_clientes = gestao_creditos.calcular_rateio_clientes(
+                            df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, ind_u["usina"]
                         )
                         if df_clientes.empty:
                             st.info("Sem dados de clientes para esta usina ainda.")
                         else:
-                            st.dataframe(df_clientes, use_container_width=True, hide_index=True)
+                            df_clientes_exibir = df_clientes.copy()
+                            df_clientes_exibir["Rateio Sugerido (%)"] = df_clientes_exibir["rateio_sugerido_pct"].apply(lambda v: f"{v}%")
+                            st.dataframe(
+                                df_clientes_exibir[[
+                                    "codigo_cliente", "status", "consumo_medio", "saldo",
+                                    "meses_autonomia", "status_autonomia",
+                                    "Rateio Sugerido (%)", "meses_apos_rateio",
+                                ]].rename(columns={
+                                    "codigo_cliente": "Cliente", "status": "Status",
+                                    "consumo_medio": "Consumo Médio (kWh)", "saldo": "Saldo (kWh)",
+                                    "meses_autonomia": "Meses de Autonomia", "status_autonomia": "Situação",
+                                    "meses_apos_rateio": "Meses Após Rateio Sugerido",
+                                }),
+                                use_container_width=True, hide_index=True,
+                            )
+
+                        st.markdown("**🧪 Simular novos clientes**")
+                        st.caption("Só para visualização — não grava nada, o rateio real continua sendo mudado manualmente na Coelba.")
+                        qtd_simular = st.number_input(
+                            "Quantos clientes simular?", min_value=0, max_value=10, value=0, step=1,
+                            key=f"sim_qtd_{ind_u['usina']}",
+                        )
+                        if qtd_simular > 0:
+                            novos_clientes_sim = []
+                            for i in range(int(qtd_simular)):
+                                col_nome, col_consumo = st.columns([2, 1])
+                                nome = col_nome.text_input(
+                                    f"Nome do cliente {i + 1}", value=f"Novo cliente {i + 1}",
+                                    key=f"sim_nome_{ind_u['usina']}_{i}",
+                                )
+                                consumo = col_consumo.number_input(
+                                    f"Consumo (kWh) — cliente {i + 1}", min_value=0.0, step=50.0,
+                                    key=f"sim_consumo_{ind_u['usina']}_{i}",
+                                )
+                                novos_clientes_sim.append({"nome": nome, "consumo_3m": consumo})
+
+                            if st.button("▶️ Simular", key=f"btn_simular_{ind_u['usina']}"):
+                                sim = gestao_creditos.simular_novos_clientes(
+                                    df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual,
+                                    ind_u["usina"], novos_clientes_sim,
+                                )
+                                c1, c2, c3 = st.columns(3)
+                                c1.metric("Geração da Usina", f"{sim['capacidade']:,.0f} kWh")
+                                c2.metric(
+                                    "Ocupação atual", f"{sim['ocupacao_atual']:,.0f} kWh",
+                                    f"{sim['percentual_atual']:.0f}% ocupado",
+                                )
+                                delta_kwh = sim["ocupacao_simulada"] - sim["ocupacao_atual"]
+                                c3.metric(
+                                    "Ocupação simulada", f"{sim['ocupacao_simulada']:,.0f} kWh",
+                                    f"+{delta_kwh:,.0f} kWh → {sim['percentual_simulado']:.0f}% ocupado",
+                                )
+                                if sim["percentual_simulado"] > 100:
+                                    st.warning(
+                                        f"⚠️ Com esses clientes, a ocupação passaria de 100% "
+                                        f"({sim['percentual_simulado']:.0f}%) — não cabe todo mundo sem estourar a usina."
+                                    )
+                                st.write("Rateio sugerido com os novos clientes incluídos:")
+                                df_sim_exibir = sim["df_simulado"].copy()
+                                df_sim_exibir["Rateio Sugerido (%)"] = df_sim_exibir["rateio_sugerido_pct"].apply(lambda v: f"{v}%")
+                                st.dataframe(
+                                    df_sim_exibir[[
+                                        "codigo_cliente", "status", "consumo_medio", "saldo",
+                                        "meses_autonomia", "Rateio Sugerido (%)", "meses_apos_rateio",
+                                    ]].rename(columns={
+                                        "codigo_cliente": "Cliente", "status": "Status",
+                                        "consumo_medio": "Consumo Médio (kWh)", "saldo": "Saldo (kWh)",
+                                        "meses_autonomia": "Meses de Autonomia",
+                                        "meses_apos_rateio": "Meses Após Rateio Sugerido",
+                                    }),
+                                    use_container_width=True, hide_index=True,
+                                )
 
                 st.markdown("#### 🤝 Sugestões de apoio entre usinas do CNPJ")
                 st.caption("Sugestão para avaliação manual — nenhuma mudança de rateio é aplicada automaticamente.")

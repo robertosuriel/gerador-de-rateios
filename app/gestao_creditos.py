@@ -27,6 +27,10 @@ LIMIAR_MESES_MINIMO = 2.0    # abaixo disso, cliente/usina precisa de mais ratei
 LIMIAR_MESES_MAXIMO = 4.0    # acima disso, cliente/usina pode ceder rateio
 LIMIAR_MESES_ALVO = 3.0      # meta ideal de meses de autonomia
 
+# Acima disso, o cliente tem crédito de sobra pra "emprestar" temporariamente seu rateio
+# (conceito novo de "Ocupação Temporária" — não mexe nos indicadores existentes).
+LIMIAR_MESES_DOADOR_TEMPORARIO = 8.0
+
 
 # ==========================================
 # CARREGAMENTO
@@ -60,6 +64,21 @@ COLUNAS_ESPERADAS = {
 STATUS_COMPENSANDO = ("compensando", "primeiro faturamento")
 STATUS_AGUARDANDO_COMPENSACAO = "aguardando compensação"
 STATUS_AGUARDANDO_RATEIO = "aguardando rateio"
+STATUS_TROCA_TITULARIDADE = "troca de titularidade"
+
+# A Gestão de Leads tem outros status além desses (ex.: "Contrato em Assinatura" — cliente
+# ainda nem foi codificado pela Coelba) que não representam demanda real na usina e não
+# devem contar em nenhum indicador.
+STATUS_RELEVANTES = set(STATUS_COMPENSANDO) | {
+    STATUS_AGUARDANDO_COMPENSACAO, STATUS_AGUARDANDO_RATEIO, STATUS_TROCA_TITULARIDADE,
+}
+
+
+def _filtrar_leads_relevantes(df_leads_usina: pd.DataFrame) -> pd.DataFrame:
+    if df_leads_usina.empty:
+        return df_leads_usina
+    status_normalizado = df_leads_usina["status"].astype(str).str.strip().str.lower()
+    return df_leads_usina[status_normalizado.isin(STATUS_RELEVANTES)]
 
 
 def _ler_aba(planilha: gspread.Spreadsheet, nome: str) -> pd.DataFrame:
@@ -144,31 +163,65 @@ def _resolver_ug(df_usinas_cnpj: pd.DataFrame, usina: str) -> str:
 
 
 def indicadores_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
-                          usina: str, n_meses: int = 3) -> pd.DataFrame:
-    """Retorna um DataFrame com consumo médio, saldo e meses de autonomia por cliente da usina."""
+                          df_leads_atual: pd.DataFrame, usina: str, n_meses: int = 3) -> pd.DataFrame:
+    """
+    Retorna um DataFrame com consumo médio, saldo e meses de autonomia por cliente da usina.
+
+    A lista de clientes vem da Gestão de Leads (fato_leads_atual) — fonte da verdade de quem
+    pertence à usina — e não do relatório da Coelba: o relatório às vezes omite clientes com
+    rateio 0% há muitos meses, e às vezes inclui clientes de outra usina que estão sendo
+    temporariamente apoiados por esta. Quando um cliente da Gestão de Leads não tem consumo_3m
+    no histórico central, usa o consumo contratado ("Consumo compensável Blue") como aproximação.
+    """
+    colunas_saida = ["codigo_cliente", "status", "consumo_medio", "qtd_meses",
+                      "saldo", "meses_autonomia", "status_autonomia"]
+
+    df_leads_usina = (
+        df_leads_atual[df_leads_atual["usina"] == usina]
+        if not df_leads_atual.empty and "usina" in df_leads_atual.columns
+        else df_leads_atual.iloc[0:0]
+    )
+    df_leads_usina = _filtrar_leads_relevantes(df_leads_usina)
+    if df_leads_usina.empty:
+        return pd.DataFrame(columns=colunas_saida)
+
     df_u = df_cliente_mensal[df_cliente_mensal["usina"] == usina]
-    if df_u.empty:
-        return pd.DataFrame(columns=["codigo_cliente", "consumo_medio", "qtd_meses",
-                                      "saldo", "meses_autonomia", "status"])
+    meses = _ultimos_n_meses(df_u, n_meses) if not df_u.empty else []
+    df_janela = df_u[df_u["mes_referencia"].isin(meses)] if meses else df_u.iloc[0:0]
 
-    meses = _ultimos_n_meses(df_u, n_meses)
-    df_janela = df_u[df_u["mes_referencia"].isin(meses)]
+    consumo_lookup, qtd_lookup = {}, {}
+    if not df_janela.empty:
+        agg = df_janela.groupby("codigo_cliente")["energia_consumida_kwh"].agg(consumo_medio="mean", qtd_meses="count")
+        for codigo, linha in agg.iterrows():
+            k = _normalizar_codigo(codigo)
+            consumo_lookup[k] = linha["consumo_medio"]
+            qtd_lookup[k] = int(linha["qtd_meses"])
 
-    consumo = (
-        df_janela.groupby("codigo_cliente")["energia_consumida_kwh"]
-        .agg(consumo_medio="mean", qtd_meses="count")
-        .reset_index()
-    )
+    saldo_u = df_saldo_atual[df_saldo_atual["usina"] == usina]
+    saldo_lookup = {
+        _normalizar_codigo(k): v
+        for k, v in zip(saldo_u["codigo_cliente"], saldo_u["saldo_credito_acumulado"])
+    }
 
-    saldo_u = df_saldo_atual[df_saldo_atual["usina"] == usina][["codigo_cliente", "saldo_credito_acumulado"]]
-    saldo_u = saldo_u.rename(columns={"saldo_credito_acumulado": "saldo"})
+    linhas = []
+    for _, lead in df_leads_usina.iterrows():
+        codigo = str(lead.get("codigo_cliente", "")).strip()
+        codigo_norm = _normalizar_codigo(codigo)
+        contratado = float(lead.get("consumo_compensavel_blue", 0) or 0)
+        consumo_medio = consumo_lookup.get(codigo_norm, contratado)
+        saldo = saldo_lookup.get(codigo_norm, 0.0)
+        meses_autonomia = meses_autonomia_cliente(saldo, consumo_medio)
+        linhas.append({
+            "codigo_cliente": codigo,
+            "status": lead.get("status", ""),
+            "consumo_medio": consumo_medio,
+            "qtd_meses": qtd_lookup.get(codigo_norm, 0),
+            "saldo": saldo,
+            "meses_autonomia": meses_autonomia,
+            "status_autonomia": status_autonomia(meses_autonomia),
+        })
 
-    df_out = consumo.merge(saldo_u, on="codigo_cliente", how="left")
-    df_out["saldo"] = df_out["saldo"].fillna(0.0)
-    df_out["meses_autonomia"] = df_out.apply(
-        lambda r: meses_autonomia_cliente(r["saldo"], r["consumo_medio"]), axis=1
-    )
-    df_out["status"] = df_out["meses_autonomia"].apply(status_autonomia)
+    df_out = pd.DataFrame(linhas, columns=colunas_saida)
     return df_out.sort_values("meses_autonomia").reset_index(drop=True)
 
 
@@ -214,8 +267,9 @@ def indicadores_usina(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFr
         if not df_leads_atual.empty and "usina" in df_leads_atual.columns
         else df_leads_atual.iloc[0:0]
     )
+    df_leads_usina = _filtrar_leads_relevantes(df_leads_usina)
 
-    ocupacao = compensando = aguardando_compensacao = aguardando_rateio = 0.0
+    ocupacao = compensando = aguardando_compensacao = aguardando_rateio = troca_titularidade = 0.0
     for _, row in df_leads_usina.iterrows():
         codigo_norm = _normalizar_codigo(row.get("codigo_cliente", ""))
         contratado = float(row.get("consumo_compensavel_blue", 0) or 0)
@@ -229,6 +283,8 @@ def indicadores_usina(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFr
             aguardando_compensacao += contratado
         elif status == STATUS_AGUARDANDO_RATEIO:
             aguardando_rateio += contratado
+        elif status == STATUS_TROCA_TITULARIDADE:
+            troca_titularidade += contratado
 
     percentual_ocupado = round((ocupacao / capacidade * 100), 2) if capacidade else 0.0
 
@@ -249,6 +305,23 @@ def indicadores_usina(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFr
 
     meses_autonomia_usina = round(saldo_beneficiarias / ocupacao, 2) if ocupacao else 0.0
 
+    # "Ocupação Temporária" (conceito novo, não mexe em nenhum indicador acima): exclui da soma
+    # os clientes com mais de LIMIAR_MESES_DOADOR_TEMPORARIO meses de crédito — eles continuam
+    # contando normalmente na Ocupação real, mas como têm saldo de sobra, o rateio deles pode
+    # ser "emprestado" temporariamente a outro cliente (novo, ou de outra usina do mesmo CNPJ)
+    # sem prejuízo — é isso que sobra aqui: capacidade_emprestavel_kwh.
+    df_clientes_temp = indicadores_clientes(df_cliente_mensal, df_saldo_atual, df_leads_atual, usina, n_meses)
+    if not df_clientes_temp.empty:
+        ocupacao_temporaria = float(
+            df_clientes_temp.loc[
+                df_clientes_temp["meses_autonomia"] <= LIMIAR_MESES_DOADOR_TEMPORARIO, "consumo_medio"
+            ].sum()
+        )
+    else:
+        ocupacao_temporaria = ocupacao
+    capacidade_emprestavel_kwh = round(max(0.0, ocupacao - ocupacao_temporaria), 2)
+    percentual_ocupado_temporario = round((ocupacao_temporaria / capacidade * 100), 2) if capacidade else 0.0
+
     return {
         "usina": usina,
         "capacidade": round(capacidade, 2),
@@ -260,6 +333,10 @@ def indicadores_usina(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFr
         "compensando": round(compensando, 2),
         "aguardando_compensacao": round(aguardando_compensacao, 2),
         "aguardando_rateio": round(aguardando_rateio, 2),
+        "troca_titularidade": round(troca_titularidade, 2),
+        "ocupacao_temporaria": round(ocupacao_temporaria, 2),
+        "capacidade_emprestavel_kwh": capacidade_emprestavel_kwh,
+        "percentual_ocupado_temporario": percentual_ocupado_temporario,
         "n_meses_considerados": len(meses),
     }
 
@@ -325,6 +402,11 @@ def indicadores_cnpj(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFra
     percentual_ocupado = round((ocupacao_total / capacidade_total * 100), 2) if capacidade_total else 0.0
     meses_autonomia = round(saldo_total / ocupacao_total, 2) if ocupacao_total else 0.0
 
+    ocupacao_temporaria_total = sum(i["ocupacao_temporaria"] for i in ind_por_usina)
+    percentual_ocupado_temporario = (
+        round((ocupacao_temporaria_total / capacidade_total * 100), 2) if capacidade_total else 0.0
+    )
+
     return {
         "cnpj": cnpj,
         "qtd_usinas": len(usinas),
@@ -336,6 +418,10 @@ def indicadores_cnpj(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFra
         "compensando": round(sum(i["compensando"] for i in ind_por_usina), 2),
         "aguardando_compensacao": round(sum(i["aguardando_compensacao"] for i in ind_por_usina), 2),
         "aguardando_rateio": round(sum(i["aguardando_rateio"] for i in ind_por_usina), 2),
+        "troca_titularidade": round(sum(i["troca_titularidade"] for i in ind_por_usina), 2),
+        "ocupacao_temporaria": round(ocupacao_temporaria_total, 2),
+        "capacidade_emprestavel_kwh": round(sum(i["capacidade_emprestavel_kwh"] for i in ind_por_usina), 2),
+        "percentual_ocupado_temporario": percentual_ocupado_temporario,
         "usinas": ind_por_usina,
     }
 
@@ -365,14 +451,20 @@ def sugestoes_apoio(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFram
         if ind["meses_autonomia_usina"] > LIMIAR_MESES_MAXIMO:
             folga_percentual = max(0.0, 100.0 - ind["percentual_ocupado"])
             capacidade_livre_kwh = round(ind["capacidade"] * folga_percentual / 100, 2)
+            # "Temporariamente livre": consumo dos clientes com >8 meses de crédito (ver
+            # indicadores_usina/capacidade_emprestavel_kwh) — pode ser cedido por um tempo,
+            # mesmo que isso deixe a ocupação real da usina passar de 100%.
+            capacidade_temporariamente_livre_kwh = ind["capacidade_emprestavel_kwh"]
             doadoras.append({
                 "usina": usina,
                 "meses_autonomia_usina": ind["meses_autonomia_usina"],
                 "percentual_ocupado": ind["percentual_ocupado"],
                 "capacidade_livre_kwh": capacidade_livre_kwh,
+                "capacidade_temporariamente_livre_kwh": capacidade_temporariamente_livre_kwh,
+                "capacidade_total_livre_kwh": round(capacidade_livre_kwh + capacidade_temporariamente_livre_kwh, 2),
             })
 
-        df_clientes = indicadores_clientes(df_cliente_mensal, df_saldo_atual, usina, n_meses)
+        df_clientes = indicadores_clientes(df_cliente_mensal, df_saldo_atual, df_leads_atual, usina, n_meses)
         criticos_usina = df_clientes[df_clientes["meses_autonomia"] < LIMIAR_MESES_MINIMO].copy()
         criticos_usina["usina"] = usina
         criticos_usina["deficit_kwh"] = (
@@ -413,13 +505,35 @@ def sugestoes_apoio(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFram
 # PLANILHA GERENCIAL (formato "Geral" + "Usinas", no molde da análise manual)
 # ==========================================
 
-def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
-                              df_usinas_cnpj: pd.DataFrame, df_leads_atual: pd.DataFrame,
-                              usina: str, n_meses: int = 3) -> pd.DataFrame:
+def arredondar_percentuais_100(fracoes: pd.Series) -> pd.Series:
     """
-    Estende indicadores_clientes com as colunas de rateio (mesma lógica de
-    processador._enriquecer_gestao_leads, só que a partir do histórico acumulado
-    nas abas centrais em vez de um único relatório):
+    Arredonda uma série de frações (que somam ~1.0) para percentuais inteiros (0-100) que
+    somam exatamente 100 — método dos maiores restos (Hamilton). Arredondar cada linha de
+    forma independente (round normal) pode fechar em 99% ou 101%; este método corrige isso
+    dando o ponto percentual que falta/sobra para quem tem o maior resto decimal.
+    """
+    if fracoes.empty:
+        return fracoes.astype(int)
+
+    soma = fracoes.sum()
+    if soma <= 0:
+        return pd.Series(0, index=fracoes.index)
+
+    valores = (fracoes / soma) * 100  # renormaliza pra soma=1 exata antes de arredondar
+    base = valores.apply(lambda v: int(v))  # parte inteira (piso)
+    falta = 100 - int(base.sum())
+
+    resultado = base.copy()
+    if falta > 0:
+        restos = (valores - base).sort_values(ascending=False)
+        resultado.loc[restos.index[:falta]] += 1
+    return resultado
+
+
+def _calcular_colunas_rateio(df: pd.DataFrame, capacidade: float) -> pd.DataFrame:
+    """
+    Aplica as colunas de rateio a um DataFrame de clientes que já tenha as colunas
+    consumo_medio/saldo/meses_autonomia (mesma lógica de processador._enriquecer_gestao_leads):
       - Rateio Mensal Estável = consumo médio / capacidade da usina
       - Rateio Corretivo: cliente <2 meses -> cobre o déficit; 2-4 meses -> mantém
         proporcional ao consumo; >4 meses -> zera (tem excedente de crédito)
@@ -430,15 +544,14 @@ def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd
         Sugerido for aplicado
     'Último Rateio Válido' e 'Meses de Crédito Mantendo Rateio' ficam zerados por
     enquanto — dependem de um input do rateio realmente vigente na Coelba, que
-    ainda não existe no pipeline.
+    ainda não existe no pipeline. Usada tanto pelo cálculo real (calcular_rateio_clientes)
+    quanto pela simulação de novos clientes (simular_novos_clientes) — mesma fórmula nos dois.
     """
-    ind_usina = indicadores_usina(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina, n_meses)
-    capacidade = ind_usina["capacidade"]
-
-    df = indicadores_clientes(df_cliente_mensal, df_saldo_atual, usina, n_meses)
+    df = df.copy()
     if df.empty:
         for col in ["rateio_mensal_estavel", "rateio_corretivo", "rateio_normalizado",
-                    "rateio_sugerido", "meses_apos_rateio", "ultimo_rateio_valido", "meses_mantendo_rateio"]:
+                    "rateio_sugerido", "rateio_sugerido_pct", "meses_apos_rateio",
+                    "ultimo_rateio_valido", "meses_mantendo_rateio"]:
             df[col] = []
         return df
 
@@ -461,6 +574,8 @@ def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd
     soma = df["rateio_corretivo"].sum()
     df["rateio_normalizado"] = df["rateio_corretivo"].apply(lambda x: round(x / soma, 4) if soma else 0.0)
     df["rateio_sugerido"] = df["rateio_normalizado"]
+    # Versão em percentual inteiro (0-100), pronta pra exibir — sempre soma 100% por usina.
+    df["rateio_sugerido_pct"] = arredondar_percentuais_100(df["rateio_sugerido"])
 
     def _meses_apos(row):
         c, s, rn = row["consumo_medio"], row["saldo"], row["rateio_sugerido"]
@@ -473,6 +588,68 @@ def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd
         if r["consumo_medio"] else 0.0, axis=1
     )
     return df
+
+
+def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
+                              df_usinas_cnpj: pd.DataFrame, df_leads_atual: pd.DataFrame,
+                              usina: str, n_meses: int = 3) -> pd.DataFrame:
+    """Estende indicadores_clientes com as colunas de rateio (ver _calcular_colunas_rateio)."""
+    ind_usina = indicadores_usina(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina, n_meses)
+    df = indicadores_clientes(df_cliente_mensal, df_saldo_atual, df_leads_atual, usina, n_meses)
+    return _calcular_colunas_rateio(df, ind_usina["capacidade"])
+
+
+def simular_novos_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
+                            df_usinas_cnpj: pd.DataFrame, df_leads_atual: pd.DataFrame,
+                            usina: str, novos_clientes: list, n_meses: int = 3) -> dict:
+    """
+    Simula o efeito de adicionar clientes hipotéticos (sem histórico, saldo=0) na usina:
+    recalcula ocupação/% ocupado e o rateio de TODOS os clientes (reais + simulados) como se
+    esses novos clientes já estivessem cadastrados. Útil para decidir onde dá pra encaixar um
+    cliente novo sem estourar 100% de ocupação nem desequilibrar o rateio dos demais.
+
+    `novos_clientes`: lista de dicts {"nome": str, "consumo_3m": float}, um por cliente
+    hipotético, ex. [{"nome": "João Batista da Costa", "consumo_3m": 500}].
+
+    Não grava nada — é só para visualização/decisão; a mudança real de rateio continua sendo
+    feita manualmente na Coelba, como sempre.
+    """
+    ind_atual = indicadores_usina(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina, n_meses)
+    capacidade = ind_atual["capacidade"]
+
+    df_atual = calcular_rateio_clientes(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina, n_meses)
+
+    consumos = [float(nc["consumo_3m"]) for nc in novos_clientes]
+    linhas_novas = [
+        {
+            "codigo_cliente": nc.get("nome") or f"Novo cliente {i + 1}",
+            "status": "Simulado",
+            "consumo_medio": float(nc["consumo_3m"]),
+            "qtd_meses": 0,
+            "saldo": 0.0,
+            "meses_autonomia": 0.0,
+            "status_autonomia": "crítico",
+        }
+        for i, nc in enumerate(novos_clientes)
+    ]
+    df_base = df_atual[["codigo_cliente", "status", "consumo_medio", "qtd_meses",
+                         "saldo", "meses_autonomia", "status_autonomia"]]
+    df_com_novos = pd.concat([df_base, pd.DataFrame(linhas_novas)], ignore_index=True)
+    df_simulado = _calcular_colunas_rateio(df_com_novos, capacidade)
+
+    ocupacao_nova = round(ind_atual["ocupacao"] + sum(consumos), 2)
+    percentual_novo = round((ocupacao_nova / capacidade * 100), 2) if capacidade else 0.0
+
+    return {
+        "usina": usina,
+        "capacidade": capacidade,
+        "ocupacao_atual": ind_atual["ocupacao"],
+        "percentual_atual": ind_atual["percentual_ocupado"],
+        "ocupacao_simulada": ocupacao_nova,
+        "percentual_simulado": percentual_novo,
+        "df_atual": df_atual,
+        "df_simulado": df_simulado,
+    }
 
 
 def montar_aba_usinas(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFrame,
@@ -524,6 +701,7 @@ def montar_aba_geral(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFra
             ind_u["compensando"],
             ind_u["aguardando_compensacao"],
             ind_u["aguardando_rateio"],
+            ind_u["troca_titularidade"],
             f"{caso['caso'].upper()} — {caso['descricao']}",
         ]
 
@@ -538,6 +716,7 @@ def montar_aba_geral(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFra
         ind_cnpj["compensando"],
         ind_cnpj["aguardando_compensacao"],
         ind_cnpj["aguardando_rateio"],
+        ind_cnpj["troca_titularidade"],
         f"{caso_consolidado['caso'].upper()} — {caso_consolidado['descricao']}",
     ]
 
@@ -545,7 +724,8 @@ def montar_aba_geral(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFra
         "Geração Média (kWh)", "Ocupação (kWh)", "Percentual Ocupado (%)",
         "Saldo Beneficiárias (kWh)", "Saldo na Unidade Geradora (kWh)",
         "Meses de Crédito na Usina", "Compensando (kWh)",
-        "Aguardando Compensação (kWh)", "Aguardando Rateio (kWh)", "Caso (matriz 9 casos)",
+        "Aguardando Compensação (kWh)", "Aguardando Rateio (kWh)",
+        "Troca de Titularidade (kWh)", "Caso (matriz 9 casos)",
     ]
     return pd.DataFrame(colunas, index=indices)
 
