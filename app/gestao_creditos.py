@@ -505,6 +505,35 @@ def sugestoes_apoio(df_usinas_cnpj: pd.DataFrame, df_cliente_mensal: pd.DataFram
 # PLANILHA GERENCIAL (formato "Geral" + "Usinas", no molde da análise manual)
 # ==========================================
 
+def _distribuir_pontos_inteiros(pesos: pd.Series, total: int) -> pd.Series:
+    """
+    Distribui `total` pontos inteiros entre os índices de `pesos`, proporcionalmente aos
+    valores (não precisam somar 1) — método dos maiores restos (Hamilton). Se todos os pesos
+    forem 0 (nenhuma base pra ser proporcional), divide igualmente entre todos.
+    """
+    if pesos.empty or total <= 0:
+        return pd.Series(0, index=pesos.index, dtype=int)
+
+    soma = pesos.sum()
+    if soma <= 0:
+        base_igual = total // len(pesos)
+        resultado = pd.Series(base_igual, index=pesos.index, dtype=int)
+        sobra = total - base_igual * len(pesos)
+        if sobra > 0:
+            resultado.iloc[:sobra] += 1
+        return resultado
+
+    valores = pesos / soma * total
+    base = valores.apply(lambda v: int(v))  # parte inteira (piso)
+    falta = total - int(base.sum())
+
+    resultado = base.copy()
+    if falta > 0:
+        restos = (valores - base).sort_values(ascending=False)
+        resultado.loc[restos.index[:falta]] += 1
+    return resultado
+
+
 def arredondar_percentuais_100(fracoes: pd.Series) -> pd.Series:
     """
     Arredonda uma série de frações (que somam ~1.0) para percentuais inteiros (0-100) que
@@ -514,20 +543,9 @@ def arredondar_percentuais_100(fracoes: pd.Series) -> pd.Series:
     """
     if fracoes.empty:
         return fracoes.astype(int)
-
-    soma = fracoes.sum()
-    if soma <= 0:
+    if fracoes.sum() <= 0:
         return pd.Series(0, index=fracoes.index)
-
-    valores = (fracoes / soma) * 100  # renormaliza pra soma=1 exata antes de arredondar
-    base = valores.apply(lambda v: int(v))  # parte inteira (piso)
-    falta = 100 - int(base.sum())
-
-    resultado = base.copy()
-    if falta > 0:
-        restos = (valores - base).sort_values(ascending=False)
-        resultado.loc[restos.index[:falta]] += 1
-    return resultado
+    return _distribuir_pontos_inteiros(fracoes, 100)
 
 
 def _calcular_colunas_rateio(df: pd.DataFrame, capacidade: float) -> pd.DataFrame:
@@ -599,6 +617,48 @@ def calcular_rateio_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd
     return _calcular_colunas_rateio(df, ind_usina["capacidade"])
 
 
+def reajustar_rateio_manual(df_clientes: pd.DataFrame, capacidade: float, overrides: dict) -> pd.DataFrame:
+    """
+    Aplica ajustes manuais no Rateio Sugerido (%) de um ou mais clientes e redistribui
+    automaticamente o restante entre os demais, proporcionalmente à participação que eles já
+    tinham entre si no rateio sugerido original — mantendo a soma sempre em 100%. Recalcula
+    também Meses Após Rateio Sugerido com base no percentual final de cada cliente.
+
+    `df_clientes`: saída de calcular_rateio_clientes (precisa ter rateio_sugerido_pct).
+    `overrides`: {codigo_cliente: novo_percentual (0-100)} — só os clientes travados manualmente.
+    Não valida se a soma dos travados passa de 100%; quem chama deve conferir antes (a sobra
+    pros demais fica em 0 nesse caso, mas o total pode passar de 100%).
+    """
+    df = df_clientes.copy()
+    if df.empty or not overrides:
+        return df
+
+    overrides = {str(k): float(v) for k, v in overrides.items()}
+    codigo_str = df["codigo_cliente"].astype(str)
+    is_locked = codigo_str.isin(overrides.keys())
+
+    soma_travada = sum(overrides.values())
+    sobra = max(0.0, 100.0 - soma_travada)
+
+    pct_final = pd.Series(0, index=df.index, dtype=int)
+    pct_final.loc[is_locked] = codigo_str[is_locked].map(overrides).round().astype(int)
+
+    livres_idx = df.index[~is_locked]
+    if len(livres_idx) > 0:
+        base_livres = df.loc[livres_idx, "rateio_sugerido_pct"].astype(float)
+        pct_final.loc[livres_idx] = _distribuir_pontos_inteiros(base_livres, int(round(sobra)))
+
+    df["rateio_sugerido_pct"] = pct_final
+    df["rateio_sugerido"] = df["rateio_sugerido_pct"] / 100.0
+
+    def _meses_apos(row):
+        c, s, rn = row["consumo_medio"], row["saldo"], row["rateio_sugerido"]
+        return round(((rn * capacidade) - c + s) / c, 2) if c else 0.0
+    df["meses_apos_rateio"] = df.apply(_meses_apos, axis=1)
+
+    return df
+
+
 def simular_novos_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
                             df_usinas_cnpj: pd.DataFrame, df_leads_atual: pd.DataFrame,
                             usina: str, novos_clientes: list, n_meses: int = 3) -> dict:
@@ -649,6 +709,83 @@ def simular_novos_clientes(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.D
         "percentual_simulado": percentual_novo,
         "df_atual": df_atual,
         "df_simulado": df_simulado,
+    }
+
+
+def simular_apoio_entre_usinas(df_cliente_mensal: pd.DataFrame, df_saldo_atual: pd.DataFrame,
+                                df_usinas_cnpj: pd.DataFrame, df_leads_atual: pd.DataFrame,
+                                usina_origem: str, codigo_cliente: str, usina_apoio: str,
+                                rateio_pct_apoio: float, n_meses: int = 3) -> dict:
+    """
+    Simula um cliente da usina_origem recebendo, ALÉM do rateio que já tem lá, um apoio
+    (rateio adicional) de uma usina_apoio do mesmo CNPJ — útil quando um cliente sozinho não
+    tem meses de crédito suficiente na própria usina.
+
+    Consumo e saldo são do CLIENTE (mesmo valor nas duas usinas — é a mesma unidade
+    consumidora); só o rateio % é específico de cada usina. O "Meses Após Rateio com Apoio"
+    soma a contribuição em kWh das duas usinas antes de comparar com o consumo do cliente.
+
+    `rateio_pct_apoio`: percentual (0-100) que o usuário decide dar a esse cliente na
+    usina_apoio — os demais clientes que já existem lá se reajustam automaticamente
+    (mesma lógica de reajustar_rateio_manual) pra soma continuar em 100%.
+
+    Não grava nada — é só para visualização/decisão.
+    """
+    ind_origem = indicadores_usina(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina_origem, n_meses)
+    df_origem = calcular_rateio_clientes(df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, usina_origem, n_meses)
+
+    linha_origem = df_origem[df_origem["codigo_cliente"].astype(str) == str(codigo_cliente)]
+    if linha_origem.empty:
+        raise ValueError(f"Cliente '{codigo_cliente}' não encontrado na usina '{usina_origem}'.")
+    linha_origem = linha_origem.iloc[0]
+    consumo_medio = float(linha_origem["consumo_medio"])
+    saldo_cliente = float(linha_origem["saldo"])
+    rateio_pct_origem = int(linha_origem["rateio_sugerido_pct"])
+    meses_apos_rateio_origem = float(linha_origem["meses_apos_rateio"])
+
+    # Adiciona o cliente na usina_apoio (com o consumo/saldo reais dele, pra ficar consistente
+    # na tabela) e trava o % que o usuário decidiu — os demais clientes de lá se reajustam.
+    sim_apoio = simular_novos_clientes(
+        df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual,
+        usina_apoio, [{"nome": str(codigo_cliente), "consumo_3m": consumo_medio}], n_meses,
+    )
+    capacidade_apoio = sim_apoio["capacidade"]
+    df_apoio_completo = reajustar_rateio_manual(
+        sim_apoio["df_simulado"], capacidade_apoio, {str(codigo_cliente): rateio_pct_apoio}
+    )
+    # corrige o saldo/status da linha sintética (simular_novos_clientes zera saldo por padrão,
+    # mas é o mesmo cliente/saldo real) e recalcula os meses só com a usina_apoio.
+    idx_cliente_apoio = df_apoio_completo.index[df_apoio_completo["codigo_cliente"].astype(str) == str(codigo_cliente)]
+    df_apoio_completo.loc[idx_cliente_apoio, "saldo"] = saldo_cliente
+    df_apoio_completo.loc[idx_cliente_apoio, "status"] = f"🤝 Apoio de {usina_origem}"
+
+    def _meses_apos(row):
+        c, s, rn = row["consumo_medio"], row["saldo"], row["rateio_sugerido"]
+        return round(((rn * capacidade_apoio) - c + s) / c, 2) if c else 0.0
+    df_apoio_completo.loc[idx_cliente_apoio, "meses_apos_rateio"] = df_apoio_completo.loc[idx_cliente_apoio].apply(_meses_apos, axis=1)
+
+    rateio_pct_apoio_final = int(df_apoio_completo.loc[idx_cliente_apoio, "rateio_sugerido_pct"].iloc[0])
+
+    # Combinado: soma a contribuição em kWh das duas usinas antes de comparar com o consumo.
+    contribuicao_origem_kwh = (rateio_pct_origem / 100) * ind_origem["capacidade"]
+    contribuicao_apoio_kwh = (rateio_pct_apoio_final / 100) * capacidade_apoio
+    meses_apos_rateio_combinado = round(
+        ((contribuicao_origem_kwh + contribuicao_apoio_kwh) - consumo_medio + saldo_cliente) / consumo_medio, 2
+    ) if consumo_medio else 0.0
+
+    return {
+        "codigo_cliente": str(codigo_cliente),
+        "consumo_medio": consumo_medio,
+        "saldo_cliente": saldo_cliente,
+        "usina_origem": usina_origem,
+        "capacidade_origem": ind_origem["capacidade"],
+        "rateio_pct_origem": rateio_pct_origem,
+        "meses_apos_rateio_origem": meses_apos_rateio_origem,
+        "usina_apoio": usina_apoio,
+        "capacidade_apoio": capacidade_apoio,
+        "rateio_pct_apoio": rateio_pct_apoio_final,
+        "df_apoio_completo": df_apoio_completo,
+        "meses_apos_rateio_combinado": meses_apos_rateio_combinado,
     }
 
 

@@ -411,29 +411,128 @@ with tab_saude:
                     })
                 st.dataframe(pd.DataFrame(linhas_tabela), use_container_width=True, hide_index=True)
 
+                dfs_clientes_por_usina = {
+                    ind_u["usina"]: gestao_creditos.calcular_rateio_clientes(
+                        df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, ind_u["usina"]
+                    )
+                    for ind_u in ind_cnpj["usinas"]
+                }
+
+                apoio_ativo_key = f"apoio_ativo_{cnpj_sel}"
+                apoio_ativo = st.session_state.get(apoio_ativo_key)
+                resultado_apoio = None
+                if apoio_ativo:
+                    try:
+                        resultado_apoio = gestao_creditos.simular_apoio_entre_usinas(
+                            df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual,
+                            apoio_ativo["usina_origem"], apoio_ativo["codigo_cliente"],
+                            apoio_ativo["usina_apoio"], apoio_ativo["rateio_pct_apoio"],
+                        )
+                    except Exception as e:
+                        st.warning(f"Não foi possível recalcular a simulação de apoio ativa: {e}")
+                        del st.session_state[apoio_ativo_key]
+                        apoio_ativo = None
+
                 st.markdown("#### 👥 Clientes por usina")
                 for ind_u in ind_cnpj["usinas"]:
                     with st.expander(f"{ind_u['usina']} — {ind_u['meses_autonomia_usina']:.1f} meses de autonomia"):
-                        df_clientes = gestao_creditos.calcular_rateio_clientes(
-                            df_cliente_mensal, df_saldo_atual, df_usinas_cnpj, df_leads_atual, ind_u["usina"]
-                        )
+                        df_clientes = dfs_clientes_por_usina[ind_u["usina"]]
+                        if apoio_ativo and resultado_apoio and ind_u["usina"] == apoio_ativo["usina_apoio"]:
+                            df_clientes = resultado_apoio["df_apoio_completo"].copy()
+                            idx_apoio = df_clientes.index[
+                                df_clientes["codigo_cliente"].astype(str) == resultado_apoio["codigo_cliente"]
+                            ]
+                            df_clientes.loc[idx_apoio, "meses_apos_rateio"] = resultado_apoio["meses_apos_rateio_combinado"]
+                        elif apoio_ativo and resultado_apoio and ind_u["usina"] == apoio_ativo["usina_origem"]:
+                            df_clientes = df_clientes.copy()
+                            idx_origem = df_clientes.index[
+                                df_clientes["codigo_cliente"].astype(str) == resultado_apoio["codigo_cliente"]
+                            ]
+                            df_clientes.loc[idx_origem, "status"] = f"🤝 Apoiado por {apoio_ativo['usina_apoio']}"
+                            df_clientes.loc[idx_origem, "meses_apos_rateio"] = resultado_apoio["meses_apos_rateio_combinado"]
                         if df_clientes.empty:
                             st.info("Sem dados de clientes para esta usina ainda.")
                         else:
-                            df_clientes_exibir = df_clientes.copy()
-                            df_clientes_exibir["Rateio Sugerido (%)"] = df_clientes_exibir["rateio_sugerido_pct"].apply(lambda v: f"{v}%")
-                            st.dataframe(
-                                df_clientes_exibir[[
-                                    "codigo_cliente", "status", "consumo_medio", "saldo",
-                                    "meses_autonomia", "status_autonomia",
-                                    "Rateio Sugerido (%)", "meses_apos_rateio",
-                                ]].rename(columns={
-                                    "codigo_cliente": "Cliente", "status": "Status",
-                                    "consumo_medio": "Consumo Médio (kWh)", "saldo": "Saldo (kWh)",
-                                    "meses_autonomia": "Meses de Autonomia", "status_autonomia": "Situação",
-                                    "meses_apos_rateio": "Meses Após Rateio Sugerido",
-                                }),
-                                use_container_width=True, hide_index=True,
+                            st.caption(
+                                "Edite o **Rateio Sugerido (%)** de um cliente pra travar esse valor — "
+                                "os demais se reajustam automaticamente pra soma continuar em 100%."
+                            )
+                            col_tabela, col_reset = st.columns([5, 1])
+                            versao_editor_key = f"editor_rateio_versao_{ind_u['usina']}"
+                            versao_editor = st.session_state.get(versao_editor_key, 0)
+                            if col_reset.button("↩️ Resetar", key=f"btn_reset_rateio_{ind_u['usina']}"):
+                                versao_editor += 1
+                                st.session_state[versao_editor_key] = versao_editor
+                                st.rerun()
+
+                            colunas_base = ["codigo_cliente", "status", "consumo_medio", "saldo",
+                                             "meses_autonomia", "status_autonomia",
+                                             "rateio_sugerido_pct", "meses_apos_rateio"]
+                            df_editor_input = df_clientes[colunas_base].reset_index(drop=True)
+
+                            editado = col_tabela.data_editor(
+                                df_editor_input,
+                                key=f"editor_rateio_{ind_u['usina']}_{versao_editor}",
+                                num_rows="fixed",
+                                hide_index=True,
+                                use_container_width=True,
+                                column_config={
+                                    "codigo_cliente": st.column_config.TextColumn("Cliente", disabled=True),
+                                    "status": st.column_config.TextColumn("Status", disabled=True),
+                                    "consumo_medio": st.column_config.NumberColumn("Consumo Médio (kWh)", disabled=True, format="%.0f"),
+                                    "saldo": st.column_config.NumberColumn("Saldo (kWh)", disabled=True, format="%.0f"),
+                                    "meses_autonomia": st.column_config.NumberColumn("Meses de Autonomia", disabled=True, format="%.2f"),
+                                    "status_autonomia": st.column_config.TextColumn("Situação", disabled=True),
+                                    "rateio_sugerido_pct": st.column_config.NumberColumn(
+                                        "Rateio Sugerido (%)", min_value=0, max_value=100, step=1,
+                                        help="Edite pra travar o rateio deste cliente.",
+                                    ),
+                                    "meses_apos_rateio": st.column_config.NumberColumn("Meses Após Rateio Sugerido", disabled=True, format="%.2f"),
+                                },
+                            )
+
+                            overrides = {
+                                str(df_editor_input.loc[i, "codigo_cliente"]): editado.loc[i, "rateio_sugerido_pct"]
+                                for i in range(len(df_editor_input))
+                                if editado.loc[i, "rateio_sugerido_pct"] != df_editor_input.loc[i, "rateio_sugerido_pct"]
+                            }
+
+                            if overrides:
+                                soma_travada = sum(overrides.values())
+                                if soma_travada > 100:
+                                    st.error(
+                                        f"A soma dos rateios travados manualmente ({soma_travada:.0f}%) já passa de "
+                                        f"100% — reduza algum valor antes de continuar."
+                                    )
+                                else:
+                                    df_reajustado = gestao_creditos.reajustar_rateio_manual(
+                                        df_clientes, ind_u["capacidade"], overrides
+                                    )
+                                    st.write("**Resultado após o ajuste manual:**")
+                                    df_result_exibir = df_reajustado.copy()
+                                    df_result_exibir["Rateio Sugerido (%)"] = df_result_exibir["rateio_sugerido_pct"].apply(lambda v: f"{v}%")
+                                    st.dataframe(
+                                        df_result_exibir[[
+                                            "codigo_cliente", "Rateio Sugerido (%)", "meses_apos_rateio",
+                                        ]].rename(columns={
+                                            "codigo_cliente": "Cliente",
+                                            "meses_apos_rateio": "Meses Após Rateio Sugerido",
+                                        }),
+                                        use_container_width=True, hide_index=True,
+                                    )
+
+                        if apoio_ativo and resultado_apoio and ind_u["usina"] == apoio_ativo["usina_origem"]:
+                            st.info(
+                                f"🤝 O cliente **{resultado_apoio['codigo_cliente']}** está recebendo apoio simulado "
+                                f"da usina **{apoio_ativo['usina_apoio']}** ({resultado_apoio['rateio_pct_apoio']}% "
+                                f"de rateio lá). **Meses de Crédito Após Rateio com Apoio: "
+                                f"{resultado_apoio['meses_apos_rateio_combinado']:.2f}** "
+                                f"(era {resultado_apoio['meses_apos_rateio_origem']:.2f} só com esta usina)."
+                            )
+                        elif apoio_ativo and resultado_apoio and ind_u["usina"] == apoio_ativo["usina_apoio"]:
+                            st.info(
+                                f"🤝 O cliente **{resultado_apoio['codigo_cliente']}** (marcado na tabela acima) é da "
+                                f"usina **{apoio_ativo['usina_origem']}** e está simulado recebendo apoio daqui."
                             )
 
                         st.markdown("**🧪 Simular novos clientes**")
@@ -511,6 +610,61 @@ with tab_saude:
                         )
                     else:
                         st.info("Nenhum cliente crítico (menos de 2 meses de autonomia) neste CNPJ no momento.")
+
+                st.markdown("#### 🤝🔬 Simular Apoio entre Usinas")
+                st.caption(
+                    "Simula um cliente de uma usina recebendo apoio (rateio adicional) de outra usina do mesmo "
+                    "CNPJ — mostra a situação nas duas usinas e o total de meses de crédito somando as duas. "
+                    "Só para visualização, não grava nada."
+                )
+                if apoio_ativo:
+                    st.success(
+                        f"Simulação ativa: cliente **{apoio_ativo['codigo_cliente']}** (usina "
+                        f"**{apoio_ativo['usina_origem']}**) recebendo **{apoio_ativo['rateio_pct_apoio']}%** de "
+                        f"apoio da usina **{apoio_ativo['usina_apoio']}**. Abra os expanders das duas usinas acima "
+                        f"pra ver o efeito."
+                    )
+                    if st.button("❌ Remover simulação de apoio", key=f"btn_remover_apoio_{cnpj_sel}"):
+                        del st.session_state[apoio_ativo_key]
+                        st.rerun()
+                else:
+                    usinas_cnpj_lista = [u["usina"] for u in ind_cnpj["usinas"]]
+                    if len(usinas_cnpj_lista) < 2:
+                        st.info("Esse CNPJ só tem uma usina — não dá pra simular apoio entre usinas diferentes.")
+                    else:
+                        col_origem, col_cliente, col_apoio, col_pct = st.columns([1.3, 1.3, 1.3, 1])
+                        usina_origem_sel = col_origem.selectbox(
+                            "Usina de origem", usinas_cnpj_lista, key=f"apoio_usina_origem_{cnpj_sel}"
+                        )
+
+                        df_origem_opcoes = dfs_clientes_por_usina.get(usina_origem_sel)
+                        opcoes_cliente = (
+                            df_origem_opcoes["codigo_cliente"].astype(str).tolist()
+                            if df_origem_opcoes is not None and not df_origem_opcoes.empty else []
+                        )
+                        cliente_sel = (
+                            col_cliente.selectbox("Cliente", opcoes_cliente, key=f"apoio_cliente_{cnpj_sel}")
+                            if opcoes_cliente else None
+                        )
+                        if not opcoes_cliente:
+                            col_cliente.caption("Sem clientes nessa usina.")
+
+                        usinas_apoio_opcoes = [u for u in usinas_cnpj_lista if u != usina_origem_sel]
+                        usina_apoio_sel = col_apoio.selectbox(
+                            "Usina que vai apoiar", usinas_apoio_opcoes, key=f"apoio_usina_apoio_{cnpj_sel}"
+                        )
+
+                        rateio_pct_sel = col_pct.number_input(
+                            "Rateio na usina de apoio (%)", min_value=0, max_value=100, value=10, step=1,
+                            key=f"apoio_pct_{cnpj_sel}",
+                        )
+
+                        if cliente_sel and st.button("▶️ Simular Apoio", key=f"btn_simular_apoio_{cnpj_sel}"):
+                            st.session_state[apoio_ativo_key] = {
+                                "usina_origem": usina_origem_sel, "codigo_cliente": cliente_sel,
+                                "usina_apoio": usina_apoio_sel, "rateio_pct_apoio": rateio_pct_sel,
+                            }
+                            st.rerun()
 
                 st.divider()
                 if st.button("📥 Gerar Planilha Gerencial", key=f"btn_gerencial_{cnpj_sel}", type="primary"):
